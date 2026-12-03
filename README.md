@@ -19,13 +19,12 @@ Use at your own risk. No warranties or support commitments.
 - **IP Allowlist Enforcement**: Validates client IPs against org-specific allowlists in Redis/Valkey
 - **CIDR Block Support**: Supports both individual IPs and CIDR notation (e.g., `10.0.0.0/24`)
 - **Multi-Organization Support**: Allows access if ANY organization permits the client IP
-- **Redis Cluster Support**: Full cluster support with automatic node discovery and routing
+- **Redis Cluster Support**: Follows `MOVED` and `ASK` redirects through pooled connections to the owning node
 - **Configurable Fail-Open Policy**: Allows requests when Redis is unavailable (configurable via `failOpen`)
-- **Connection Pooling**: Efficient Redis connection management with context-aware timeouts
-- **Multi-Level Caching**: IP decision cache + org allowlist cache with LRU eviction
+- **Connection Pooling**: One shared pool per Valkey node per Traefik process (shared by every router using the same settings), with a background idle reaper
+- **Multi-Level Caching**: IP decision cache + org allowlist cache, shared across routers and configuration reloads
 - **TLS/SSL Support**: Configurable TLS modes (`secure`, `insecure`, `disabled`) for Redis connections
-- **Buffer Pooling**: Reuses buffers to reduce memory allocations under load
-- **Structured JSON Logging**: Only logs errors, not successful requests
+- **Structured JSON Logging**: Rate-limited `warn` lines when a lookup fails; nothing is logged for successful requests
 - **Request Timeouts**: Configurable per-request timeout with context cancellation
 
 ## Quick Start
@@ -103,16 +102,17 @@ spec:
 | `redisUsername` | string | `""` | Redis username (Redis 6+ ACL) |
 | `redisPassword` | string | `traefik` | Redis password |
 | `orgHeader` | string | `X-Org` | Header containing org IDs (set by JWT middleware) |
-| `poolSize` | int | `500` | Max Redis connections |
-| `maxConnIdleTime` | duration | `5m` | Max idle time before closing connection |
-| `poolWaitTimeout` | duration | `500ms` | Max wait for available connection |
-| `cacheTTL` | duration | `10m` | Cache entry TTL |
-| `cacheMaxSize` | int | `100000` | Max cached IP entries |
+| `poolSize` | int | `500` | Max connections per Valkey node per Traefik process, shared by all routers with the same connection and pool settings (each cluster node reached via redirect gets its own pool of this size) |
+| `maxConnIdleTime` | duration | `5m` | Idle connections older than this are closed by a background reaper |
+| `poolWaitTimeout` | duration | `500ms` | Max wait for available connection (must be > 0) |
+| `cacheTTL` | duration | `10m` | Cache entry TTL (must be > 0); also the maximum time an allowlist change (including a revocation) takes to apply |
+| `cacheMaxSize` | int | `100000` | Max cached `orgID`+IP decisions |
+| `orgCacheMaxSize` | int | `10000` | Max cached org allowlists; size it above the number of active orgs to avoid thrashing |
 | `clusterMode` | bool | `true` | Enable Redis Cluster support |
 | `tlsMode` | string | `secure` | TLS mode: `disabled`, `secure`, or `insecure` |
 | `keyPrefix` | string | `uuid` | Redis key prefix for allowlist keys |
 | `failOpen` | bool | `true` | Allow traffic when Redis is unavailable |
-| `requestTimeout` | duration | `5s` | Max time for request processing |
+| `requestTimeout` | duration | `5s` | Max time for request processing (must be > 0) |
 
 ## Redis Cluster
 
@@ -131,12 +131,11 @@ spec:
 ```
 
 **How it works:**
-- Handles `MOVED` redirects for `EXISTS`, `SISMEMBER`, and `SMEMBERS` commands
-- Automatically routes requests to the correct cluster node
+- Follows `MOVED` and `ASK` redirects (at most 2 hops) for `SMEMBERS`; `ASK` sends `ASKING` before the command
+- Redirect targets use pooled connections with the same credentials, TLS mode and pool settings. At most 16 target nodes are tracked per configured address; when a new node appears, the least recently used idle target pool is closed and replaced (a lookup fails with `too_many_redirect_pools` only if all 16 are busy). Target pools with no connections are closed after `max(2 × maxConnIdleTime, 1m)` without use
 - Uses hash tags in keys (`{keyPrefix}:{orgID}:allowed`) for consistent cluster slot routing
-- Discovers cluster nodes via `CLUSTER NODES` command
 
-**⚠️ Important:** Without `clusterMode: true`, `MOVED` redirects are not handled, which may cause errors when keys are on different nodes.
+**⚠️ Important:** With `clusterMode: false`, a `MOVED`/`ASK` reply is treated as a lookup failure and resolved by the `failOpen` policy (it is never treated as an empty allowlist).
 
 ## TLS/SSL Support
 
@@ -239,28 +238,52 @@ kubectl exec -n traefik redis-0 -- redis-cli --user default -a password \
 1. **JWT middleware** extracts org IDs from token and sets `X-Org` header
 2. **Plugin extracts** client IP from `X-Forwarded-For`, `X-Real-IP`, or `RemoteAddr`
 3. **No org header?** Request passes through (no authentication required)
-4. **For each org ID**:
-   - Check in-memory IP cache for `orgID:clientIP`
+4. **Org ID validation**: every org ID must be 1-128 characters of `[A-Za-z0-9_-]` and at most 10 org IDs are accepted per request; otherwise the request is rejected with `403` without any lookup or caching, and an `invalid_org_header` warning is logged. Production org IDs are assumed to be UUIDs (`keyPrefix: uuid`).
+   **⚠️ This is a new source of `403` responses.** Confirm the org ID format and the maximum number of org IDs per request issued by your JWT middleware before rolling out.
+5. **For each org ID**:
+   - Check in-memory IP cache for the `orgID`/`clientIP` pair
    - Check org allowlist cache for parsed IPs/CIDRs
    - On cache miss, fetch all members with `SMEMBERS` from Redis
    - Check exact IP match, then check CIDR ranges
-5. **Decision**:
+6. **Decision**:
    - ✅ Allow if ANY org permits the IP (exact match or CIDR range)
    - ✅ Allow if org has no allowlist in Redis (empty set)
-   - ✅ Allow if Redis unavailable (when `failOpen: true`)
+   - ✅ Allow if Redis unavailable or the lookup fails (when `failOpen: true`); ❌ deny when `failOpen: false`
    - ❌ Deny if org exists but IP not allowed
+   - ❌ Deny if any org ID is invalid or more than 10 org IDs are sent
 
 **Caching:**
-- **IP Cache**: Caches allow/deny decisions per `orgID:clientIP` pair (configurable TTL and max size)
-- **Org Allowlist Cache**: Caches parsed CIDR blocks and exact IPs per organization (up to 100 orgs)
-- Both caches use LRU eviction when full
+- **IP Cache**: Caches allow/deny decisions per `orgID`/`clientIP` pair (`cacheTTL`, `cacheMaxSize`); a decision never outlives the allowlist entry it was derived from
+- **Org Allowlist Cache**: Caches parsed CIDR blocks and exact IPs per organization (`cacheTTL`, `orgCacheMaxSize`)
+- Caches are shared by every router with the same Valkey address, credentials, TLS mode, `keyPrefix`, `cacheTTL`, `cacheMaxSize` and `orgCacheMaxSize`, and survive configuration reloads
+- An allowlist change, including removing an IP, takes effect within `cacheTTL`
+- When full, expired entries are dropped first, then arbitrary entries until the cache is at 90% of its maximum size
+- Failed lookups are never cached
+
+**Connection pools:**
+- Pools are shared per Traefik process by Valkey address, credentials, TLS mode, `poolSize`, `maxConnIdleTime` and `poolWaitTimeout`; routers with different pool settings get separate pools
+- Pools for configured addresses are never removed while Traefik runs: changing the address, credentials or pool settings leaves the old pool (with its idle connections closed by the reaper) until restart
+- A pooled connection closed by the server is detected and the command is retried once on a new connection; timeouts are not retried
+- Replies are size-limited (64 KiB per line and per member, 100,000 members, 8 MiB in total); a malformed or oversized reply closes the connection and is treated as a lookup failure
 
 **Logging:**
-- Structured JSON logging to stdout
-- No logs for successful requests
-- ERROR logs for Redis connection and command failures
+- Structured JSON logging to stdout; no logs for successful requests
+- A `warn` line is written when a lookup fails and the request is resolved by `failOpen`, or when a request is rejected by org ID validation; at most once per reason and middleware every 10s per Traefik process, with a `suppressed` count
+- Fields: `reason` (`pool_exhausted`, `pool_closed`, `dial_error`, `auth_error`, `protocol_error`, `server_error`, `connection_error`, `redirect_error`, `redirect_limit`, `moved_without_cluster_mode`, `timeout`, `too_many_redirect_pools`, `invalid_org_header`), `middleware`, `redis_addr`, `fail_open`; `auth_error` lines carry a sanitised `detail` (max 200 characters) and `invalid_org_header` lines carry `detail` `invalid_org_id` or `too_many_orgs`
+- Org IDs, client IPs and credentials are never logged
 
 ## Version History
+
+### Unreleased
+- Shared connection pools and caches across routers and configuration reloads; background idle reaper
+- Correct RESP reply parsing (no truncated allowlists or desynchronised connections) with reply size limits
+- `MOVED`/`ASK` follow pooled connections; `MOVED` with `clusterMode: false` is now a lookup failure
+- Stale pooled connections retried once on a new connection
+- Org ID validation (`[A-Za-z0-9_-]`, max 128 characters, max 10 per request) — new `403` source
+- `cacheTTL`, `requestTimeout` and `poolWaitTimeout` must be positive
+- New `orgCacheMaxSize` option (default 10000, previously fixed at 100)
+- Rate-limited `warn` logs for failed lookups
+- Removed buffer pooling and unused `KEYS`/`CLUSTER NODES`/`SISMEMBER`/`EXISTS` helpers
 
 ### v0.1.12 (2026-02-04)
 - Major refactor: replaced raw syscall-based connections with `net.Conn` throughout
